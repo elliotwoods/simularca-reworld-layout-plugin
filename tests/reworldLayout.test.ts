@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   moduleWorldTransforms,
+  panelOutlineSegmentPositions,
+  panelRectangles,
   panelSizeMeters,
   parseReworldParams,
   seamPolyline,
@@ -51,7 +53,9 @@ describe("parseReworldParams", () => {
       moduleDiameterMm: 120,
       panelCurvatureDegrees: 4,
       circleSegments: 48,
-      moduleColor: "#ffffff"
+      moduleColor: "#ffffff",
+      showPanelOutlines: true,
+      panelOutlineColor: "#888888"
     });
   });
 
@@ -146,5 +150,52 @@ describe("moduleWorldTransforms", () => {
     expect(row1.position[0]).toBeCloseTo(row0.position[0], 9);
     expect(row1.position[2]).toBeCloseTo(row0.position[2], 9);
     expect(row1.position[1] - row0.position[1]).toBeCloseTo(height, 9);
+  });
+});
+
+describe("panelRectangles", () => {
+  it("produces one rectangle per panel", () => {
+    const p = defaults();
+    expect(panelRectangles(p)).toHaveLength(p.panelsX * p.panelsY);
+  });
+
+  it("frames the column-0/row-0 panel flat in the XY plane", () => {
+    const p = defaults();
+    const { width, height } = panelSizeMeters(p);
+    const rect = panelRectangles(p)[0]!;
+    expect(rect.column).toBe(0);
+    expect(rect.panelRow).toBe(0);
+    const [bl, br, tr, tl] = rect.corners;
+    expect(bl).toEqual([0, 0, 0]);
+    expect(br![0]).toBeCloseTo(width, 9);
+    expect(br![2]).toBeCloseTo(0, 9);
+    expect(tr![0]).toBeCloseTo(width, 9);
+    expect(tr![1]).toBeCloseTo(height, 9);
+    expect(tl![1]).toBeCloseTo(height, 9);
+    expect(tl![2]).toBeCloseTo(0, 9);
+  });
+
+  it("rotates a later column's far edge off the XY plane", () => {
+    const p = defaults();
+    const rects = panelRectangles(p);
+    const col1 = rects.find((r) => r.column === 1 && r.panelRow === 0)!;
+    // Hinge edge (u = 0) stays on z = 0; far edge (u = W) is rotated.
+    expect(col1.corners[0]![2]).toBeCloseTo(0, 9);
+    expect(col1.corners[1]![2]).toBeLessThan(0);
+  });
+
+  it("emits a closed 4-edge loop per panel as line-segment positions", () => {
+    const p = defaults();
+    const { width } = panelSizeMeters(p);
+    const positions = panelOutlineSegmentPositions(p);
+    expect(positions.length).toBe(p.panelsX * p.panelsY * 4 * 2 * 3);
+    // First edge of the first rectangle: bottom-left -> bottom-right.
+    // positions is a Float32Array, so use float32-appropriate tolerance.
+    expect(positions[0]).toBeCloseTo(0, 5);
+    expect(positions[1]).toBeCloseTo(0, 5);
+    expect(positions[2]).toBeCloseTo(0, 5);
+    expect(positions[3]).toBeCloseTo(width, 5);
+    expect(positions[4]).toBeCloseTo(0, 5);
+    expect(positions[5]).toBeCloseTo(0, 5);
   });
 });

@@ -19,7 +19,9 @@ const DEFAULTS = {
   moduleDiameterMm: 120,
   panelCurvatureDegrees: 4,
   circleSegments: 48,
-  moduleColor: "#ffffff"
+  moduleColor: "#ffffff",
+  showPanelOutlines: true,
+  panelOutlineColor: "#888888"
 } as const;
 
 const DEG_TO_RAD = Math.PI / 180;
@@ -34,6 +36,8 @@ export interface ReworldLayoutParams {
   panelCurvatureDegrees: number;
   circleSegments: number;
   moduleColor: string;
+  showPanelOutlines: boolean;
+  panelOutlineColor: string;
 }
 
 export interface ModuleTransform {
@@ -72,6 +76,10 @@ export function parseReworldParams(actor: ActorNode): ReworldLayoutParams {
     typeof params.moduleColor === "string" && params.moduleColor.trim()
       ? params.moduleColor.trim()
       : DEFAULTS.moduleColor;
+  const outlineColor =
+    typeof params.panelOutlineColor === "string" && params.panelOutlineColor.trim()
+      ? params.panelOutlineColor.trim()
+      : DEFAULTS.panelOutlineColor;
   return {
     modulesPerPanelX: clampNumber(params.modulesPerPanelX, DEFAULTS.modulesPerPanelX, 1, 256, true),
     modulesPerPanelY: clampNumber(params.modulesPerPanelY, DEFAULTS.modulesPerPanelY, 1, 256, true),
@@ -86,7 +94,12 @@ export function parseReworldParams(actor: ActorNode): ReworldLayoutParams {
       180
     ),
     circleSegments: clampNumber(params.circleSegments, DEFAULTS.circleSegments, 8, 128, true),
-    moduleColor: color
+    moduleColor: color,
+    showPanelOutlines:
+      typeof params.showPanelOutlines === "boolean"
+        ? params.showPanelOutlines
+        : DEFAULTS.showPanelOutlines,
+    panelOutlineColor: outlineColor
   };
 }
 
@@ -162,6 +175,75 @@ export function moduleWorldTransforms(params: ReworldLayoutParams): ModuleTransf
   return out;
 }
 
+export interface PanelRectangle {
+  column: number;
+  panelRow: number;
+  /** World-space corners, in order: bottom-left, bottom-right, top-right, top-left. */
+  corners: Array<[number, number, number]>;
+}
+
+/**
+ * The four world-space corners of every panel boundary. Each panel spans its
+ * column's full width [0, W] and one panel-row of height H, mapped through the
+ * column's yaw exactly like the modules so the outline sits in the panel plane.
+ */
+export function panelRectangles(params: ReworldLayoutParams): PanelRectangle[] {
+  const { width, height } = panelSizeMeters(params);
+  const curvatureRad = params.panelCurvatureDegrees * DEG_TO_RAD;
+  const seams = seamPolyline(params);
+  const out: PanelRectangle[] = [];
+  for (let c = 0; c < params.panelsX; c += 1) {
+    const theta = c * curvatureRad;
+    const cos = Math.cos(theta);
+    const sin = Math.sin(theta);
+    const seam = seams[c]!;
+    const toWorld = (u: number, v: number): [number, number, number] => [
+      seam.x + u * cos,
+      v,
+      seam.z - u * sin
+    ];
+    for (let pr = 0; pr < params.panelsY; pr += 1) {
+      const v0 = pr * height;
+      const v1 = (pr + 1) * height;
+      out.push({
+        column: c,
+        panelRow: pr,
+        corners: [toWorld(0, v0), toWorld(width, v0), toWorld(width, v1), toWorld(0, v1)]
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Flat line-segment vertex positions (consecutive xyz pairs) outlining every
+ * panel rectangle, ready for a single THREE.LineSegments BufferAttribute.
+ * 4 edges x 2 vertices x 3 components per panel.
+ */
+export function panelOutlineSegmentPositions(params: ReworldLayoutParams): Float32Array {
+  const rects = panelRectangles(params);
+  const out = new Float32Array(rects.length * 4 * 2 * 3);
+  let o = 0;
+  for (const rect of rects) {
+    const c = rect.corners;
+    const edges: Array<[[number, number, number], [number, number, number]]> = [
+      [c[0]!, c[1]!],
+      [c[1]!, c[2]!],
+      [c[2]!, c[3]!],
+      [c[3]!, c[0]!]
+    ];
+    for (const [a, b] of edges) {
+      out[o++] = a[0];
+      out[o++] = a[1];
+      out[o++] = a[2];
+      out[o++] = b[0];
+      out[o++] = b[1];
+      out[o++] = b[2];
+    }
+  }
+  return out;
+}
+
 /** Straight-line distance from the first seam to the last column's right edge. */
 function chordWidthMeters(params: ReworldLayoutParams): number {
   const { width } = panelSizeMeters(params);
@@ -180,6 +262,9 @@ interface ReworldState {
   mesh: THREE.InstancedMesh | null;
   geometry: THREE.CircleGeometry | null;
   material: THREE.MeshBasicMaterial | null;
+  outline: THREE.LineSegments | null;
+  outlineGeometry: THREE.BufferGeometry | null;
+  outlineMaterial: THREE.LineBasicMaterial | null;
   lastSignature: string;
   lastCount: number;
 }
@@ -200,6 +285,9 @@ function createReworldRoot(): THREE.Group {
     mesh: null,
     geometry: null,
     material: null,
+    outline: null,
+    outlineGeometry: null,
+    outlineMaterial: null,
     lastSignature: "",
     lastCount: -1
   };
@@ -215,7 +303,8 @@ function geometrySignature(params: ReworldLayoutParams): string {
     pitch: params.modulePitchMm,
     diameter: params.moduleDiameterMm,
     curve: params.panelCurvatureDegrees,
-    segs: params.circleSegments
+    segs: params.circleSegments,
+    outlines: params.showPanelOutlines
   });
 }
 
@@ -267,8 +356,42 @@ function rebuildLayout(state: ReworldState, params: ReworldLayoutParams): void {
   mesh.count = count;
   mesh.instanceMatrix.needsUpdate = true;
 
+  rebuildPanelOutlines(state, params);
+
   state.lastCount = count;
   state.lastSignature = geometrySignature(params);
+}
+
+function rebuildPanelOutlines(state: ReworldState, params: ReworldLayoutParams): void {
+  if (!state.outlineMaterial) {
+    state.outlineMaterial = new THREE.LineBasicMaterial();
+  }
+  state.outlineMaterial.color.set(params.panelOutlineColor);
+
+  if (!params.showPanelOutlines) {
+    if (state.outline) {
+      state.outline.visible = false;
+    }
+    return;
+  }
+
+  const positions = panelOutlineSegmentPositions(params);
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+
+  if (!state.outline) {
+    const outline = new THREE.LineSegments(geometry, state.outlineMaterial);
+    outline.name = "reworld-layout-panel-outlines";
+    outline.frustumCulled = false;
+    state.group.add(outline);
+    state.outline = outline;
+    state.outlineGeometry = geometry;
+  } else {
+    state.outlineGeometry?.dispose();
+    state.outline.geometry = geometry;
+    state.outlineGeometry = geometry;
+    state.outline.visible = true;
+  }
 }
 
 function buildStatusValues(params: ReworldLayoutParams): Record<string, unknown> {
@@ -287,7 +410,8 @@ function buildStatusValues(params: ReworldLayoutParams): Record<string, unknown>
     curvaturePerSeam: `${params.panelCurvatureDegrees} deg`,
     totalFanAngle: `${Number(fanAngle.toFixed(3))} deg`,
     flatSpanMm: `${Math.round(flatWidthMm)} x ${Math.round(flatHeightMm)} mm`,
-    chordWidthMm: `${Math.round(chordWidthMeters(params) * 1000)} mm`
+    chordWidthMm: `${Math.round(chordWidthMeters(params) * 1000)} mm`,
+    panelOutlines: params.showPanelOutlines ? "on" : "off"
   };
 }
 
@@ -305,7 +429,8 @@ const STATUS_ROWS: Array<{ key: string; label: string }> = [
   { key: "curvaturePerSeam", label: "Curvature / Seam" },
   { key: "totalFanAngle", label: "Total Fan Angle" },
   { key: "flatSpanMm", label: "Flat Span" },
-  { key: "chordWidthMm", label: "Chord Width" }
+  { key: "chordWidthMm", label: "Chord Width" },
+  { key: "panelOutlines", label: "Panel Outlines" }
 ];
 
 function buildStatusEntries(params: ReworldLayoutParams): ActorStatusEntry[] {
@@ -406,6 +531,19 @@ export const reworldLayoutDescriptor: ReloadableDescriptor = {
         label: "Module Color",
         type: "color",
         defaultValue: DEFAULTS.moduleColor
+      },
+      {
+        key: "showPanelOutlines",
+        label: "Panel Outlines",
+        type: "boolean",
+        defaultValue: DEFAULTS.showPanelOutlines,
+        description: "Draw a rectangle around each panel boundary."
+      },
+      {
+        key: "panelOutlineColor",
+        label: "Panel Outline Color",
+        type: "color",
+        defaultValue: DEFAULTS.panelOutlineColor
       }
     ]
   },
@@ -437,6 +575,9 @@ export const reworldLayoutDescriptor: ReloadableDescriptor = {
         if (state.material) {
           state.material.color.set(params.moduleColor);
         }
+        if (state.outlineMaterial) {
+          state.outlineMaterial.color.set(params.panelOutlineColor);
+        }
         return;
       }
       rebuildLayout(state, params);
@@ -454,11 +595,19 @@ export const reworldLayoutDescriptor: ReloadableDescriptor = {
         state.group.remove(state.mesh);
         state.mesh.dispose();
       }
+      if (state.outline) {
+        state.group.remove(state.outline);
+      }
       state.geometry?.dispose();
       state.material?.dispose();
+      state.outlineGeometry?.dispose();
+      state.outlineMaterial?.dispose();
       state.mesh = null;
       state.geometry = null;
       state.material = null;
+      state.outline = null;
+      state.outlineGeometry = null;
+      state.outlineMaterial = null;
     }
   },
   status: {

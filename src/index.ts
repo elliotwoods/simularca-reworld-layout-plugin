@@ -8,9 +8,11 @@ export {
   seamPolyline,
   moduleWorldTransforms,
   totalModuleCount,
-  parseReworldParams
+  parseReworldParams,
+  panelRectangles,
+  panelOutlineSegmentPositions
 } from "./reworldLayout";
-export type { ReworldLayoutParams } from "./reworldLayout";
+export type { ReworldLayoutParams, PanelRectangle } from "./reworldLayout";
 
 const handshake: PluginHandshakeModule = {
   manifest: {
